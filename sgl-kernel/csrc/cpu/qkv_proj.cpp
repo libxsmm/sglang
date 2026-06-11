@@ -394,7 +394,8 @@ extern at::Tensor int8_scaled_mm_with_quant(
     at::Tensor& scales2,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<at::Tensor>& out_opt = std::nullopt);
 
 extern void
 bmm_cpu(at::Tensor& out, at::Tensor& mat1, at::Tensor& mat2, bool is_vnni, const std::optional<at::Tensor>& scale);

@@ -3,6 +3,36 @@
 #include "common.h"
 #include "vec.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+// In-process timer for `weight_packed_linear`. Enabled when env var
+// SGLANG_AMX_LINEAR_TIMING=1. Prints total ns + call count at process exit.
+struct WeightPackedLinearTimer {
+  std::atomic<uint64_t> total_ns{0};
+  std::atomic<uint64_t> calls{0};
+  bool enabled = false;
+  WeightPackedLinearTimer() {
+    const char* e = std::getenv("SGLANG_AMX_LINEAR_TIMING");
+    enabled = (e && e[0] == '1');
+  }
+  ~WeightPackedLinearTimer() {
+    if (!enabled) return;
+    uint64_t ns = total_ns.load();
+    uint64_t n = calls.load();
+    if (n == 0) return;
+    std::fprintf(stderr,
+                 "[AMX_LINEAR_TIMING] calls=%lu total=%.3f ms avg=%.3f us\n",
+                 (unsigned long)n, ns / 1.0e6,
+                 (double)ns / (double)n / 1000.0);
+  }
+};
+static WeightPackedLinearTimer g_amx_linear_timer;
+}  // namespace
+
 namespace {
 
 // packed   layout:
@@ -729,6 +759,10 @@ at::Tensor convert_scale_packed(at::Tensor& scale) {
 //
 at::Tensor
 weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni) {
+  const bool _timing_on = g_amx_linear_timer.enabled;
+  const auto _t0 = _timing_on
+      ? std::chrono::steady_clock::now()
+      : std::chrono::steady_clock::time_point{};
   auto packed_w = is_vnni ? mat2 : convert_weight_packed(mat2);
   bool use_fma_gemm = false;
   if (packed_w.scalar_type() == at::kFloat) {
@@ -787,7 +821,26 @@ weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at:
     }
   });
 
+  if (_timing_on) {
+    auto _t1 = std::chrono::steady_clock::now();
+    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      _t1 - _t0).count();
+    g_amx_linear_timer.total_ns.fetch_add(ns, std::memory_order_relaxed);
+    g_amx_linear_timer.calls.fetch_add(1, std::memory_order_relaxed);
+  }
   return out;
+}
+
+// Read & reset accessors for the in-process timer. The timer accumulates
+// only when env var SGLANG_AMX_LINEAR_TIMING=1 is set at process start.
+// Returned as (total_ns, calls). When the timer is disabled both are 0.
+std::tuple<int64_t, int64_t> weight_packed_linear_get_timing() {
+  return {(int64_t)g_amx_linear_timer.total_ns.load(),
+          (int64_t)g_amx_linear_timer.calls.load()};
+}
+void weight_packed_linear_reset_timing() {
+  g_amx_linear_timer.total_ns.store(0);
+  g_amx_linear_timer.calls.store(0);
 }
 
 // mat1         : [M, K]

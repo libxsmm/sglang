@@ -256,6 +256,28 @@ TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
 TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 
+# SFC-CA per-request GEMM profile dump (cf. libxsmm_gemm_dispatch.hpp).
+# When set, the per-shape breakdown is printed every time a request in the
+# current batch reaches its terminal state. When the "_RESET" variant is
+# also set, the accumulators are zeroed after the print, so each request's
+# table is independent rather than cumulative.
+_SFC_CA_PROFILE_PER_REQUEST = os.environ.get(
+    "SGLANG_SFC_CA_GEMM_PROFILE_PER_REQUEST", "0"
+) not in ("0", "", "false", "False")
+_SFC_CA_PROFILE_RESET_EACH = os.environ.get(
+    "SGLANG_SFC_CA_GEMM_PROFILE_PER_REQUEST_RESET", "0"
+) not in ("0", "", "false", "False")
+
+# Per-request total linear-op time dump (no per-shape breakdown, just one
+# row per backend). Enabled by SGLANG_LINEAR_TIMING_PER_REQUEST=1. The
+# underlying counters are populated only when SGLANG_AMX_LINEAR_TIMING=1
+# (for the default AMX backend) or SGLANG_SFC_CA_LINEAR_TIMING=1 (for the
+# SFC-CA backend). Counters reset each request so the totals reported
+# correspond to that request's decode steps.
+_LINEAR_TIMING_PER_REQUEST = os.environ.get(
+    "SGLANG_LINEAR_TIMING_PER_REQUEST", "0"
+) not in ("0", "", "false", "False")
+
 _is_npu = is_npu()
 
 
@@ -3157,6 +3179,55 @@ class Scheduler(
             self.process_batch_result_idle(batch, result)
 
         self.log_batch_result_stats(batch, result)
+
+        # SFC-CA: if any request in this batch just finished, dump the
+        # per-shape GEMM profile so the user gets aggregate stats per
+        # request without relying on clean shutdown.
+        if _SFC_CA_PROFILE_PER_REQUEST and batch.reqs:
+            try:
+                any_finished = any(r.finished() for r in batch.reqs)
+            except Exception:
+                any_finished = False
+            if any_finished:
+                try:
+                    import torch as _torch
+                    _torch.ops.sgl_kernel.sfc_ca_print_gemm_profile()
+                    if _SFC_CA_PROFILE_RESET_EACH:
+                        _torch.ops.sgl_kernel.sfc_ca_reset_gemm_profile()
+                except Exception:
+                    pass
+
+        # Per-request linear-op total time dump. Populated only when the
+        # respective C++ timer env var is set (SGLANG_AMX_LINEAR_TIMING=1
+        # or SGLANG_SFC_CA_LINEAR_TIMING=1). Each backend records via its
+        # own atomic counters; we read+reset on every request boundary so
+        # numbers reflect just-finished decode work.
+        if _LINEAR_TIMING_PER_REQUEST and batch.reqs:
+            try:
+                any_finished = any(r.finished() for r in batch.reqs)
+            except Exception:
+                any_finished = False
+            if any_finished:
+                try:
+                    import torch as _torch
+                    amx_ns, amx_calls = _torch.ops.sgl_kernel.weight_packed_linear_get_timing()
+                    sfc_ns, sfc_calls = _torch.ops.sgl_kernel.sfc_ca_linear_get_timing()
+                    if amx_calls > 0:
+                        logger.info(
+                            "[LINEAR_TIMING] backend=amx calls=%d total=%.2f ms avg=%.2f us",
+                            amx_calls, amx_ns / 1.0e6,
+                            amx_ns / max(amx_calls, 1) / 1000.0,
+                        )
+                        _torch.ops.sgl_kernel.weight_packed_linear_reset_timing()
+                    if sfc_calls > 0:
+                        logger.info(
+                            "[LINEAR_TIMING] backend=sfc_ca calls=%d total=%.2f ms avg=%.2f us",
+                            sfc_calls, sfc_ns / 1.0e6,
+                            sfc_ns / max(sfc_calls, 1) / 1000.0,
+                        )
+                        _torch.ops.sgl_kernel.sfc_ca_linear_reset_timing()
+                except Exception:
+                    pass
 
         # Emit forward pass metrics (every iteration when enabled)
         if self.enable_fpm:

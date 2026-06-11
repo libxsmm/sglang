@@ -721,6 +721,16 @@ class ServerArgs:
     enforce_piecewise_cuda_graph: bool = False
     enable_torch_compile_debug_mode: bool = False
     torch_compile_max_bs: int = 32
+    # CPU GEMM backend selector. "auto" keeps the default (Intel AMX
+    # weight_packed_linear when available); "sfc_ca" selects the SFC-CA
+    # LIBXSMM-based path implemented under sgl-kernel/csrc/cpu/sfc_ca/.
+    cpu_gemm_backend: str = "auto"
+    # SFC-CA blocked activations. When True, RMSNorm and SiLU+Mul producers
+    # write their outputs in [Mb, Kb, bm, bk] tiled layout, and the consuming
+    # sfc_ca GEMM reads them directly as blocked input. Reduces L1/L2 traffic
+    # on the GEMM input read. Only effective with cpu_gemm_backend="sfc_ca".
+    sfc_ca_blocked_activations: bool = False
+    sfc_ca_blocked_activation_size: int = 32
     piecewise_cuda_graph_max_tokens: Optional[int] = None
     piecewise_cuda_graph_tokens: Optional[List[int]] = None
     piecewise_cuda_graph_compiler: str = "eager"
@@ -4126,6 +4136,18 @@ class ServerArgs:
 
     def _handle_environment_variables(self):
         envs.SGLANG_ENABLE_TORCH_COMPILE.set("1" if self.enable_torch_compile else "0")
+        # SFC-CA CPU GEMM backend (LIBXSMM): expose to the runtime via env so
+        # that `sglang.srt.layers.amx_utils.use_sfc_ca_gemm_backend()` picks
+        # it up regardless of which subprocess loads weights.
+        os.environ["SGLANG_USE_SFC_CA_GEMM"] = (
+            "1" if self.cpu_gemm_backend == "sfc_ca" else "0"
+        )
+        os.environ["SGLANG_SFC_CA_BLOCKED_ACT"] = (
+            "1" if self.sfc_ca_blocked_activations else "0"
+        )
+        os.environ["SGLANG_SFC_CA_BLOCKED_ACT_SIZE"] = str(
+            self.sfc_ca_blocked_activation_size
+        )
         if self.mamba_ssm_dtype is not None:
             envs.SGLANG_MAMBA_SSM_DTYPE.set(self.mamba_ssm_dtype)
         envs.SGLANG_DISABLE_OUTLINES_DISK_CACHE.set(
@@ -6426,6 +6448,39 @@ class ServerArgs:
             "--enable-torch-compile",
             action="store_true",
             help="Optimize the model with torch.compile. Experimental feature.",
+        )
+        parser.add_argument(
+            "--cpu-gemm-backend",
+            type=str,
+            default=ServerArgs.cpu_gemm_backend,
+            choices=["auto", "amx", "sfc_ca"],
+            help=(
+                "CPU GEMM backend selector. 'auto' (default) uses the AMX "
+                "weight_packed_linear path when available; 'amx' forces that "
+                "path; 'sfc_ca' selects the SFC-CA LIBXSMM backend (x86_64, "
+                "BF16/FP32). Sets SGLANG_USE_SFC_CA_GEMM in the environment."
+            ),
+        )
+        parser.add_argument(
+            "--sfc-ca-blocked-activations",
+            action="store_true",
+            default=ServerArgs.sfc_ca_blocked_activations,
+            help=(
+                "Enable blocked-activation layout in the SFC-CA chains: "
+                "RMSNorm and SiLU+Mul write [Mb,Kb,bm,bk] tiles directly, and "
+                "the consuming GEMM reads blocked input. Only effective with "
+                "--cpu-gemm-backend=sfc_ca. Sets SGLANG_SFC_CA_BLOCKED_ACT."
+            ),
+        )
+        parser.add_argument(
+            "--sfc-ca-blocked-activation-size",
+            type=int,
+            default=ServerArgs.sfc_ca_blocked_activation_size,
+            help=(
+                "Tile size (bm=bk) used by --sfc-ca-blocked-activations. "
+                "Default 32; the picker falls back to a divisor of M if 32 "
+                "does not divide M."
+            ),
         )
         parser.add_argument(
             "--enable-torch-compile-debug-mode",

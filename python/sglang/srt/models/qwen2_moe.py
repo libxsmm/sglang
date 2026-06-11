@@ -40,6 +40,8 @@ from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_r
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.activation import SiluAndMul
+from sglang.srt.layers import sfc_ca_blocked as _sfc_blk
+from sglang.srt.layers.amx_utils import use_sfc_ca_blocked_acts
 from sglang.srt.layers.communicator import (
     LayerCommunicator,
     LayerScatterModes,
@@ -186,6 +188,13 @@ class Qwen2MoeMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        # SFC-CA blocked-activation fusion: gate_up_proj writes a blocked
+        # output so SiLU+Mul can run blocked-IO, and down_proj writes a
+        # blocked output so the next layer's input_layernorm can run
+        # blocked-IO. Gated by `use_sfc_ca_blocked_acts()`.
+        if use_sfc_ca_blocked_acts():
+            self.gate_up_proj.sfc_ca_blocked_out = True
+            self.down_proj.sfc_ca_blocked_out = True
 
     def forward(
         self,
@@ -194,7 +203,13 @@ class Qwen2MoeMLP(nn.Module):
         use_reduce_scatter: bool = False,
     ):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        # SFC-CA blocked-activation fusion: write SiLU+Mul output in blocked
+        # tile layout consumed directly by down_proj's blocked-input GEMM.
+        x_blocked = _sfc_blk.maybe_silu_and_mul_blocked(gate_up, self.down_proj)
+        if x_blocked is not None:
+            x = x_blocked
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(
             x, skip_all_reduce=should_allreduce_fusion or use_reduce_scatter
         )

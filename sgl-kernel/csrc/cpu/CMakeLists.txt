@@ -126,6 +126,41 @@ Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI
 target_link_libraries(common_ops PRIVATE ${TORCH_LIBRARIES} ${NUMA_LIB})
 target_include_directories(common_ops PRIVATE ${TORCH_INCLUDE_DIRS})
 
+# ============================================================================
+# Optional: SFC-CA GEMM backend (x86_64, LIBXSMM)
+# ----------------------------------------------------------------------------
+# Enabled when LIBXSMM_ROOT is set in the environment and the build target is
+# x86_64. LIBXSMM_ROOT must point at an install (or build) directory that
+# contains include/libxsmm.h and lib/libxsmm.so (or libxsmm.a). When the
+# variable is unset, sfc_ca.cpp builds in stub mode and ops raise a clear
+# error if called.
+# ============================================================================
+set(SFC_CA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/sfc_ca")
+file(GLOB SFC_CA_C_SOURCES "${SFC_CA_DIR}/sfc_models/*.c")
+# sfc_ca/*.cpp is already picked up by the recursive SOURCES glob above; we
+# only need to add the C sources for the kNN / roofline predictors here.
+target_sources(common_ops PRIVATE ${SFC_CA_C_SOURCES})
+
+if(DEFINED ENV{LIBXSMM_ROOT} AND MY_ARCH_DIR STREQUAL "x86_64")
+    set(LIBXSMM_ROOT "$ENV{LIBXSMM_ROOT}")
+    message(STATUS "SFC-CA: enabling LIBXSMM backend (LIBXSMM_ROOT=${LIBXSMM_ROOT})")
+    target_compile_definitions(common_ops PRIVATE SGL_KERNEL_HAS_SFC_CA)
+    target_include_directories(common_ops PRIVATE "${LIBXSMM_ROOT}/include")
+    find_library(LIBXSMM_LIB
+        NAMES xsmm
+        HINTS "${LIBXSMM_ROOT}/lib" "${LIBXSMM_ROOT}/lib64"
+        NO_DEFAULT_PATH)
+    if(NOT LIBXSMM_LIB)
+        message(FATAL_ERROR "SFC-CA: could not find libxsmm in ${LIBXSMM_ROOT}/lib")
+    endif()
+    message(STATUS "SFC-CA: using libxsmm at ${LIBXSMM_LIB}")
+    target_link_libraries(common_ops PRIVATE ${LIBXSMM_LIB})
+    # AMX/AVX512 are required by the BRGEMM kernels libxsmm JITs at runtime;
+    # -march=native (set globally above) supplies them on the build host.
+else()
+    message(STATUS "SFC-CA: building in stub mode (set LIBXSMM_ROOT to enable)")
+endif()
+
 install(TARGETS common_ops
     LIBRARY DESTINATION sgl_kernel
 )

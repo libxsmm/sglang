@@ -73,7 +73,8 @@ at::Tensor int8_scaled_mm_with_quant(
     at::Tensor& scales2,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
-    bool /*is_vnni*/) {
+    bool /*is_vnni*/,
+    const std::optional<at::Tensor>& out_opt) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(mat1);
   CHECK_INPUT(mat2);
   CHECK_INPUT(scales2);
@@ -96,7 +97,9 @@ at::Tensor int8_scaled_mm_with_quant(
 
   const int64_t buffer_size = M * K + M * sizeof(float);
   auto buffer = at::empty({buffer_size}, mat1.options().dtype(at::kChar));
-  auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
+  auto out = (out_opt.has_value() && out_opt->defined())
+      ? *out_opt
+      : at::empty({M, N}, mat1.options().dtype(out_dtype));
 
   const bool has_bias = bias.has_value();
   const float* bias_data = nullptr;

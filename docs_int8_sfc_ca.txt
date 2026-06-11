@@ -1,0 +1,256 @@
+================================================================================
+ SFC-CA INT8 (W8A8) GEMM Backend — Implementation Summary
+================================================================================
+
+Branch: feature_sfc_ca_gemm_backend_blocked_acts
+Date:   2026-05-22
+
+================================================================================
+1. OVERVIEW
+================================================================================
+
+The SFC-CA INT8 GEMM backend routes W8A8 (weight-int8, activation-int8) linear
+layers through LIBXSMM AMX BRGEMM micro-kernels with Space-Filling Curve
+(SFC/Gilbert) cache-aware traversal. It replaces the baseline sglang CPU INT8
+path (oneDNN-style) with a custom implementation that enables:
+
+  - Blocked activation layout [Mb, Kb, bm, bk] for improved data locality
+  - Pre-allocated / pooled intermediate buffers (zero allocation in steady state)
+  - Configurable K-layering and K-blocking factor for tile reuse tuning
+  - Fused dequant (i32 → bf16 with per-token × per-channel scales + optional bias)
+  - SFC index map for cache-friendly M×N tile visitation order
+
+Numeric recipe:
+  - Activation: per-token symmetric quant bf16 → uint8 (a/scale + 128)
+  - Weight: per-channel symmetric int8, VNNI-4 blocked [Nb,Kb,bk/4,bn,4]
+  - BRGEMM: u8 × s8 → i32 (AMX tdpbusd instruction via LIBXSMM)
+  - Compensation: 128 * sum_k(W[n,k]) pre-baked, subtracted during dequant
+  - Dequant: bf16( (Ctile[m,n] - comp[n]) * act_scale[m] * w_scale[n] [+ bias[n]] )
+
+Tile sizes: BM=32, BN=32, BK=64 (BK forced by VNNI factor 4 for int8).
+
+================================================================================
+2. FILES MODIFIED / ADDED
+================================================================================
+
+C++ kernel (sgl-kernel):
+  csrc/cpu/sfc_ca/sfc_ca_int8.hpp
+    - quantize_act_per_token_bf16_to_u8()          flat quantization
+    - quantize_act_per_token_bf16_to_u8_blocked()  blocked layout quantization
+    - prepack_weight_int8()                        VNNI-4 weight packing
+    - sfc_ca_gemm_execute_int8()                   full path (quant+GEMM+dequant)
+    - sfc_ca_gemm_execute_int8_only()              GEMM-only (u8×s8→i32)
+    - Int8KernelKey, Int8KernelCache                JIT kernel dispatch/cache
+
+  csrc/cpu/sfc_ca/sfc_ca.cpp
+    - sfc_ca_convert_weight_packed_int8()          torch op: weight prepack
+    - sfc_ca_int8_linear()                         torch op: full linear
+    - sfc_ca_int8_gemm_only()                      torch op: raw GEMM
+    - g_int8_act_pool                              activation buffer pool
+    - PrepackedWeightInt8 registry                 weight sidecar cache
+
+  csrc/cpu/sfc_ca/libxsmm_gemm_dispatch.hpp
+    - ScratchPool (singleton, grow-only)           K-layer scratch
+    - unroll_hint capped at min(brcount, 8)
+
+Python serving path:
+  python/sglang/srt/layers/quantization/w8a8_int8.py
+    - W8A8Int8LinearMethod.process_weights_after_loading: prepack via sfc_ca
+    - W8A8Int8LinearMethod.apply: routes to sfc_ca_int8_linear with blocked_input
+  python/sglang/srt/layers/amx_utils.py
+    - use_sfc_ca_gemm_backend()
+    - use_sfc_ca_blocked_acts()
+  python/sglang/srt/model_executor/cpu_graph_runner.py
+    - register_fake for sfc_ca_int8_linear (torch.compile support)
+
+Benchmarks:
+  bench_int8_sfc_ca.py     standalone bench (full path / gemm-only / blocked)
+  bench_int8_baseline.py   baseline comparison bench
+  bench_int8_tune.py       tuning sweep (klayers × kbf grid search)
+
+================================================================================
+3. TORCH OPS (C++ SCHEMA)
+================================================================================
+
+sgl_kernel::sfc_ca_convert_weight_packed_int8(Tensor weight, Tensor scale)
+    -> Tensor
+    Packs [N,K] int8 weight into VNNI-4 blocked layout + compensation buffer.
+    Result is registered in the sidecar cache for fast lookup.
+
+sgl_kernel::sfc_ca_int8_linear(Tensor x, Tensor packed_weight, Tensor w_scale,
+    Tensor? bias, Tensor? out=None, bool blocked_input=False) -> Tensor
+    Full path: bf16 input → per-token quant → AMX IGEMM → dequant → bf16 output.
+    When blocked_input=True, quantizes into [Mb,Kb,32,64] layout for the BRGEMM.
+
+sgl_kernel::sfc_ca_int8_gemm_only(Tensor x_u8, Tensor packed_weight,
+    Tensor w_scale, Tensor? out=None, bool blocked_input=False) -> Tensor
+    Raw GEMM only: uint8 input × int8 weight → int32 output. No quant/dequant.
+    For benchmarking pure BRGEMM throughput.
+
+================================================================================
+4. ENVIRONMENT VARIABLES
+================================================================================
+
+--- Required to activate the backend ---
+
+SGLANG_USE_SFC_CA_GEMM=1
+    Master switch. Activates SFC-CA for both BF16 and INT8 paths.
+    Without this, the default Intel AMX / oneDNN path is used.
+
+--- Blocked activation layout ---
+
+SGLANG_SFC_CA_BLOCKED_ACT=1
+    Enables blocked activation layout [Mb,Kb,bm,bk] for the INT8 path.
+    The quantization writes directly into blocked format and the BRGEMM
+    reads tiles with stride bm*bk (better spatial locality, no gather).
+    Requires M % 32 == 0.
+
+--- GEMM tuning knobs ---
+
+SGLANG_SFC_KLAYERS=<int>   (default: auto via kNN/roofline predictor)
+    Number of K-layers. The K dimension is split into K_layers groups;
+    each group's partial i32 tiles are accumulated in a scratch buffer
+    and reduced at the end. Reduces the per-thread tile working set.
+    Valid: 1, 2, 3, 4, ... (capped at Kb).
+
+SGLANG_SFC_KBF=<int>       (default: auto via kNN/roofline predictor)
+    K blocking factor. Within each K-layer, the Kb_per_layer K-blocks
+    are grouped into chunks of size brcount = ceil(Kb_per_layer / kbf).
+    Each BRGEMM call processes brcount tiles. Higher kbf → smaller
+    BRGEMM batch → more BRGEMM calls but smaller register pressure.
+    Valid: 1, 2, 3, ...
+
+SGLANG_SFC_BK=64           (default: 64, should not change for INT8)
+    K tile size. INT8 AMX requires BK=64 (VNNI factor 4, tile is 16×64).
+
+SGLANG_SFC_FORCE_BRGEMM=1
+    Force BRGEMM dispatch (bypass any GEMM-based fallback).
+
+SGLANG_SFC_ROOFLINE=0|1    (default: 0)
+    Use roofline model for K_layers/kbf auto-tuning (vs kNN predictor).
+
+--- Profiling / debugging ---
+
+SGLANG_SFC_CA_GEMM_PROFILE=1
+    Enable per-shape GEMM profiling (accumulates timing counters).
+
+SGLANG_SFC_CA_GEMM_PROFILE_EVERY=<int>
+    Print profile summary every N calls.
+
+SGLANG_SFC_VERBOSE=0|1
+    Print per-GEMM execution plan (M, N, K, bm, bn, bk, K_layers, etc.)
+
+SGLANG_SFC_UNROLL_HINT=<int>  (default: 16, currently capped at 8 in code)
+    BRGEMM unroll hint passed to LIBXSMM JIT. The actual hint used is
+    min(brcount, 8). Larger values can degrade perf due to icache pressure.
+
+--- LIBXSMM streaming hints ---
+
+LIBXSMM_X86_AMX_GEMM_STREAMING_A=1
+    Hint to LIBXSMM: weight tiles are streaming (not reused in L1).
+
+LIBXSMM_X86_AMX_GEMM_STREAMING_B=1
+    Hint to LIBXSMM: activation tiles are streaming.
+
+================================================================================
+5. BUFFER MANAGEMENT (ZERO-ALLOC STEADY STATE)
+================================================================================
+
+Three pooling mechanisms ensure no memory allocation during steady-state:
+
+1. Activation Pool (g_int8_act_pool):
+   - Pools x_u8 [M*K bytes] and act_scale [M*4 bytes]
+   - Grow-only: first call allocates, subsequent calls reuse
+   - Global singleton (not thread-local; INT8 linear is single-threaded entry)
+
+2. Scratch Pool (ScratchPool::instance()):
+   - For K_layers > 1: intermediate i32 tiles [K_layers × Mb × Nb × bm × bn]
+   - Singleton, grow-only, 2MB-aligned (hugepage friendly)
+   - Lock-free hot path when size fits
+
+3. Pre-allocated Output (out_opt parameter):
+   - Caller can pass a pre-allocated output tensor via `out=` parameter
+   - Benchmark scripts pre-allocate per-set output buffers and recycle them
+
+================================================================================
+6. BLOCKED ACTIVATION LAYOUT
+================================================================================
+
+When blocked_input=True:
+
+  Input (BF16): [M, K] row-major
+      ↓ quantize_act_per_token_bf16_to_u8_blocked()
+  Quantized:    [Mb, Kb, bm, bk] = [M/32, K/64, 32, 64] uint8
+
+  Memory layout: For M-block i_mb and K-block i_kb, the bm×bk tile
+  is contiguous at offset (i_mb * Kb + i_kb) * bm * bk.
+
+  BRGEMM addressing:
+    - lda = bk (row stride within a [bm, bk] tile)
+    - br_stride_b = bm * bk (stride between consecutive K-blocks)
+    - B pointer for tile (i_mb, kb_off): X + (i_mb*Kb + kb_off) * bm * bk
+
+  Benefits:
+    - Eliminates gather: each BRGEMM B-tile is fully contiguous
+    - Matches AMX tile load granularity (64-byte rows)
+    - Enables future fused RMSNorm → blocked quant producer
+
+  Constraint: M must be divisible by bm=32.
+
+================================================================================
+7. SERVER LAUNCH EXAMPLE
+================================================================================
+
+#!/usr/bin/env bash
+export SGLANG_USE_SFC_CA_GEMM=1        # activate SFC-CA backend
+export SGLANG_SFC_CA_BLOCKED_ACT=1     # use blocked activation layout
+export SGLANG_SFC_BK=64
+export SGLANG_SFC_KLAYERS=1
+export SGLANG_SFC_KBF=1
+export SGLANG_SFC_FORCE_BRGEMM=1
+export LIBXSMM_X86_AMX_GEMM_STREAMING_A=1
+export LIBXSMM_X86_AMX_GEMM_STREAMING_B=1
+export OMP_NUM_THREADS=42
+export KMP_AFFINITY=granularity=fine,compact,1,0
+export LD_LIBRARY_PATH=.../libxsmm/lib:/usr/lib64
+export LD_PRELOAD=...libiomp5.so:...libtcmalloc.so.4:...libtbbmalloc.so.2
+
+python -m sglang.launch_server \
+    --model RedHatAI/Meta-Llama-3.1-8B-quantized.w8a8 \
+    --device cpu \
+    --quantization w8a8_int8 \
+    --tp 3 \
+    --cpu-gemm-backend sfc_ca \
+    --enable-torch-compile \
+    --torch-compile-max-bs 1 \
+    --disable-radix-cache \
+    --disable-overlap-schedule
+
+================================================================================
+8. BENCHMARK USAGE
+================================================================================
+
+# Full path (quant + GEMM + dequant), all shapes, with correctness check:
+python bench_int8_sfc_ca.py --shape 0 --kbf 1 --klayers 1 --check
+
+# GEMM-only (no quant/dequant), shape 1:
+python bench_int8_sfc_ca.py --shape 1 --kbf 1 --klayers 1 --gemm-only --check
+
+# Blocked activation layout:
+python bench_int8_sfc_ca.py --shape 0 --kbf 1 --klayers 1 --blocked-input --check
+
+# Tuning sweep (shapes 1-4, klayers∈{1,2}, kbf∈{1,2}, blocked, full path):
+python bench_int8_tune.py
+
+================================================================================
+9. PERFORMANCE
+================================================================================
+
+Use the benchmark scripts above (bench_int8_sfc_ca.py / bench_int8_baseline.py
+/ bench_int8_tune.py) to measure latency and throughput for the qkv, o_proj,
+gate_up and down projection shapes, comparing the full path (quant + GEMM +
+dequant) against the GEMM-only path and the baseline backend on your target
+hardware. Specific numbers are intentionally omitted here as they are
+hardware-dependent.
+
+================================================================================

@@ -669,6 +669,30 @@ class GemmaRMSNorm(MultiPlatformOp):
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        # SFC-CA blocked-activation fusion. When the next consumer of this
+        # norm is an sfc_ca-eligible Linear, write the result in blocked
+        # tile layout (and consume blocked input if available). The Llama
+        # decoder layer wires this via `maybe_rmsnorm_blocked` directly;
+        # Qwen3.5 goes through LayerCommunicator and instead tags this
+        # norm with `_sfc_ca_consumer` so the dispatch happens here.
+        consumer = getattr(self, "_sfc_ca_consumer", None)
+        if consumer is not None or x.dim() == 4:
+            from sglang.srt.layers import sfc_ca_blocked as _sfc_blk
+            if post_residual_addition is not None and residual is not None:
+                residual = residual + post_residual_addition
+            blocked = _sfc_blk.maybe_rmsnorm_blocked(
+                self, x, residual, consumer
+            )
+            if blocked is not None:
+                # Match the existing fused/non-fused return convention.
+                if residual is None:
+                    return blocked[0]
+                return blocked[0], blocked[1]
+            # 4D input but fusion not eligible (no consumer / not on flag):
+            # unblock and fall through to the standard flat path so the
+            # final norm still works.
+            if x.dim() == 4:
+                x = torch.ops.sgl_kernel.sfc_ca_unblock_activation(x)
         if _is_cpu_amx_available:
             if residual is not None:
                 if post_residual_addition is not None:

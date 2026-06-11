@@ -1,8 +1,135 @@
 #include "common.h"
 #include "gemm.h"
 #include "moe.h"
+#include "sfc_ca/moe_libxsmm_int8.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
+
+// Region-level wall-clock TFLOPS profiler hooks (phase 3.6). All no-ops when
+// the SFC-CA backend is not compiled in. region_begin/region_end run on the
+// main thread around each parallel_2d GEMM region; add_flops runs per tile
+// (both the libxsmm and oneDNN baseline paths) so the baseline is profiled
+// with the exact same machinery.
+inline void moe_profile_region_begin() {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  sgl_kernel::sfc_ca::moe::MoeGemmProfiler::instance().region_begin();
+#endif
+}
+
+inline void moe_profile_region_end(int stage) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  sgl_kernel::sfc_ca::moe::MoeGemmProfiler::instance().region_end(stage);
+#else
+  (void)stage;
+#endif
+}
+
+inline void moe_profile_add_flops(int64_t M, int64_t N, int64_t K) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  sgl_kernel::sfc_ca::moe::MoeGemmProfiler::instance().add_flops(M, N, K);
+#else
+  (void)M;
+  (void)N;
+  (void)K;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// INT8 tile BRGEMM dispatch: LIBXSMM (SFC-CA backend) or oneDNN/AMX (default).
+//
+// The default VNNI-4 packed weight layout ([K/4][BLOCK_N][4] int8, leading
+// dim BLOCK_N) is bit-compatible with LIBXSMM's VNNI-A operand, so no
+// re-packing is needed. LIBXSMM is used only for full BLOCK_N tiles (always
+// true here: pack_vnni<int8_t> requires N == BLOCK_N). Both produce the same
+// u8 x s8 -> i32 accumulator consumed by silu_and_mul / scale_C.
+// ---------------------------------------------------------------------------
+inline void moe_tile_brgemm_i8(
+    int64_t M, int64_t N, int64_t K, int64_t lda, int64_t ldb, int64_t ldc,
+    const uint8_t* __restrict__ A, const int8_t* __restrict__ B,
+    int32_t* __restrict__ C, bool use_xsmm) {
+  moe_profile_add_flops(M, N, K);
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  if (use_xsmm && N == block_size_n()) {
+    sgl_kernel::sfc_ca::moe::moe_int8_brgemm(M, N, K, /*ld_act=*/lda, ldc, A, B, C);
+    return;
+  }
+#endif
+  at::native::cpublas::brgemm(M, N, K, lda, ldb, ldc, /*add_C=*/false, A, B, C);
+}
+
+inline bool moe_libxsmm_enabled() {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  return sgl_kernel::sfc_ca::moe::use_libxsmm_moe();
+#else
+  return false;
+#endif
+}
+
+// Upfront single-threaded JIT/cache warmup of every tile shape a stage will
+// dispatch (m_size in [1, BLOCK_M], fixed n/K/ldb/ldc). Mirrors the dense INT8
+// path resolving all kernel pointers before its parallel region: no kernel is
+// JITed concurrently from OMP workers and the global cache is warm before the
+// loop, so each worker's first lock-free-memo fill is a pure read. No-op on the
+// oneDNN path.
+inline void moe_brgemm_prewarm(
+    bool use_xsmm, int64_t n, int64_t K, int64_t ldb, int64_t ldc,
+    int64_t m_lo, int64_t m_hi) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  if (use_xsmm) {
+    sgl_kernel::sfc_ca::moe::moe_int8_prewarm(n, K, ldb, ldc, m_lo, m_hi);
+  }
+#else
+  (void)use_xsmm; (void)n; (void)K; (void)ldb; (void)ldc; (void)m_lo; (void)m_hi;
+#endif
+}
+
+// End-of-parallel-region AMX tile-config release. On the libxsmm path this
+// releases the cached tile-config configured by phase 3.2 (no-op when tile
+// config caching is disabled). On the oneDNN path it releases oneDNN's tiles.
+inline void moe_brgemm_region_end(bool use_xsmm) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  if (use_xsmm) {
+    sgl_kernel::sfc_ca::moe::moe_int8_region_end();
+    return;
+  }
+#endif
+  at::native::cpublas::brgemm_release();
+}
+
+// Whether to use the Gilbert SFC inner tile-traversal on the SFC-CA path. When
+// off (SGLANG_SFC_CA_MOE_SFC_TRAVERSAL=0) the gather-free loops fall back to
+// plain row-major loop_2d order (the same the default oneDNN/AMX path uses),
+// while STILL using the libxsmm BRGEMM and the stage-1 pre-gather hoist. This
+// isolates whether the SFC traversal + index-map lookup is a bottleneck.
+inline bool moe_sfc_traversal_enabled(bool use_xsmm) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  return use_xsmm && sgl_kernel::sfc_ca::moe::moe_use_sfc() &&
+         sgl_kernel::sfc_ca::moe::moe_use_sfc_traversal();
+#else
+  (void)use_xsmm;
+  return false;
+#endif
+}
+
+// Whether to take the experimental fused_experts stage-1 SFC path. Stage 1
+// normally gathers routed activation rows into a thread-local buffer per mb
+// (relying on loop_2d's mb-major order). When this is on, we instead pre-gather
+// all rows into a sorted [num_tokens_post_pad, K] buffer in one upfront
+// parallel pass, making stage 1 gather-free and thus SFC-eligible like stage 2.
+// Requires both SFC and the stage-1 opt-in. Default off (see header toggle).
+inline bool moe_sfc_stage1_enabled(bool use_xsmm) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+  return use_xsmm && sgl_kernel::sfc_ca::moe::moe_use_sfc() &&
+         sgl_kernel::sfc_ca::moe::moe_use_sfc_stage1();
+#else
+  (void)use_xsmm;
+  return false;
+#endif
+}
 
 template <typename scalar_t, int BLOCK_N>
 inline void silu_and_mul(
@@ -504,14 +631,7 @@ void fused_experts_int8_kernel_impl(
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
 
-  // stage 0: quantize input to uint8, [M, K]
-  at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
-    for (int64_t m = begin; m < end; ++m) {
-      quantize_row_int8<scalar_t>(Aq_tmp + m * K, As_tmp[m], input + m * K, K);
-    }
-  });
-
-  // stage 1: intermediate_cache1 = silu(hidden_states @ w1)
+  // stage 1 constants (needed early for the optional fused pre-gather)
   const int64_t MB = div_up(num_tokens_post_pad, BLOCK_M);
   const int64_t NB = div_up(N, BLOCK_N);
 
@@ -527,18 +647,112 @@ void fused_experts_int8_kernel_impl(
 
   int64_t avg_M = std::max(int64_t(1), M * topk / E);
   const bool use_brgemm = can_use_brgemm<int8_t>(avg_M);
+  const bool use_xsmm = moe_libxsmm_enabled();
+  // Experimental: SFC-traverse stage 1. We make stage 1 gather-free by laying
+  // activations out in sorted/offset order (like stage 2). Rather than a
+  // separate gather pass over Aq_tmp, we FUSE the gather into stage-0 input
+  // quantization: each input row is quantized exactly once and the result
+  // (bytes + scale) is scattered to all topk sorted slots it routes to. This
+  // replaces stage 0 on this path and avoids materializing/re-reading Aq_tmp.
+  // Only on the brgemm path; tinygemm keeps the per-mb thread-local gather.
+  const bool sfc_stage1 = use_brgemm && moe_sfc_stage1_enabled(use_xsmm);
+
+  // Single scratch allocation for the SFC stage-1 pre-gather, carved into three
+  // 64-byte-aligned regions instead of three separate at::empty calls (one
+  // malloc/free per forward instead of three). Each region is padded to 64-byte
+  // alignment to match what at::empty gave before (required by the AMX BRGEMM):
+  //   [ inv : int32[M*topk] | As_sorted : float[num_tokens_post_pad] |
+  //     A_sorted : uint8[num_tokens_post_pad * K] ]
+  at::Tensor sfc_scratch;
+  uint8_t* __restrict__ A_sorted = nullptr;
+  float* __restrict__ As_sorted = nullptr;
+
+  if (sfc_stage1) {
+    // One-shot confirmation that this branch actually runs (only triggers when
+    // avg_M = M*topk/E > 4, i.e. a prefill chunk larger than ~E/topk tokens).
+    // Guarded by env so it never fires on perf runs. Prints once per process.
+    if (std::getenv("SGLANG_SFC_CA_MOE_STAGE1_DEBUG")) {
+      static std::atomic<bool> announced{false};
+      bool expected = false;
+      if (announced.compare_exchange_strong(expected, true)) {
+        std::fprintf(stderr,
+                     "[SFC-CA] stage-1 pre-gather ACTIVE: M=%ld topk=%ld E=%ld "
+                     "avg_M=%ld num_tokens_post_pad=%ld\n",
+                     (long)M, (long)topk, (long)E, (long)avg_M, (long)num_tokens_post_pad);
+      }
+    }
+    // Each region must stay 64-byte aligned to match what three separate
+    // at::empty calls used to give (PyTorch's CPU allocator aligns to 64).
+    // The AMX/AVX512 BRGEMM reads A (and the streaming-A path in particular)
+    // with aligned tile loads, so a misaligned A_sorted base yields garbage.
+    constexpr int64_t kAlign = 64;
+    auto align_up = [](int64_t x) { return (x + kAlign - 1) / kAlign * kAlign; };
+    const int64_t inv_off = 0;
+    const int64_t as_off = align_up(inv_off + M * topk * (int64_t)sizeof(int32_t));
+    const int64_t a_off = align_up(as_off + num_tokens_post_pad * (int64_t)sizeof(float));
+    const int64_t total_bytes = a_off + num_tokens_post_pad * K;  // uint8, 1 byte each
+    sfc_scratch = at::empty({total_bytes}, at::TensorOptions().dtype(at::kByte));
+    uint8_t* __restrict__ base_ptr = sfc_scratch.data_ptr<uint8_t>();
+    int32_t* __restrict__ inv = reinterpret_cast<int32_t*>(base_ptr + inv_off);
+    As_sorted = reinterpret_cast<float*>(base_ptr + as_off);
+    A_sorted = base_ptr + a_off;
+
+    // inverse map: original routed index (token*topk + j) -> compacted sorted row
+    at::parallel_for(0, MB, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t mb = begin; mb < end; ++mb) {
+        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+        const int64_t base = offsets[mb];
+        const int64_t m_size = offsets[mb + 1] - offsets[mb];
+        for (int64_t m = 0; m < m_size; ++m) {
+          inv[A_ids[m]] = static_cast<int32_t>(base + m);
+        }
+      }
+    });
+
+    // fused stage 0 + pre-gather: quantize each input row once into its first
+    // sorted slot (which doubles as the quantization scratch), then copy the
+    // quantized bytes + scale to the remaining topk-1 slots it routes to.
+    at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        const int32_t row0 = inv[m * topk + 0];
+        quantize_row_int8<scalar_t>(A_sorted + row0 * K, As_sorted[row0], input + m * K, K);
+        const float s = As_sorted[row0];
+        for (int64_t j = 1; j < topk; ++j) {
+          const int32_t row = inv[m * topk + j];
+          copy_stub(A_sorted + row * K, A_sorted + row0 * K, K);
+          As_sorted[row] = s;
+        }
+      }
+    });
+  } else {
+    // stage 0: quantize input to uint8, [M, K]
+    at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+      for (int64_t m = begin; m < end; ++m) {
+        quantize_row_int8<scalar_t>(Aq_tmp + m * K, As_tmp[m], input + m * K, K);
+      }
+    });
+  }
 
   // here we only parallel on half of 2N to fuse silu_and_mul with gemm
+  moe_profile_region_begin();
+  // Pre-resolve every stage-1 tile kernel single-threaded (m_size in [1,BLOCK_M],
+  // fixed n=BLOCK_N, K, ld_act=K, ldc=BLOCK_N) before the parallel region.
+  if (use_brgemm)
+    moe_brgemm_prewarm(use_xsmm, /*n=*/BLOCK_N, /*K=*/K, /*ld_act=*/K,
+                       /*ldc=*/BLOCK_N, /*m_lo=*/1, /*m_hi=*/BLOCK_M);
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     // get local pointers
     int tid = get_thread_num();
-    uint8_t* __restrict__ A = A_tmp + tid * BLOCK_M * K;
+    uint8_t* __restrict__ A_local = A_tmp + tid * BLOCK_M * K;
     int32_t* __restrict__ C0 = reinterpret_cast<int32_t*>(C_tmp) + tid * 2 * BLOCK_M * BLOCK_N;
     int32_t* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
 
-    alignas(64) float As[BLOCK_M];
+    alignas(64) float As_local[BLOCK_M];
 
-    loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+    // Per-tile body. On the SFC path A/As are gather-free pointers into the
+    // pre-gathered sorted buffers; otherwise A is the thread-local gather
+    // buffer filled once per mb (when nb_offset == 0, i.e. the first nb tile).
+    auto body = [&](int64_t mb, int64_t nb, int64_t nb_offset) {
       // nb_upper from top half and nb_lower from bottom half
       int64_t nb_upper = nb, nb_lower = nb + NB;
       int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
@@ -552,42 +766,51 @@ void fused_experts_int8_kernel_impl(
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
 
-      if (nb_offset == 0) {
-        // 1.a load A
-        const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
-        for (int64_t m = 0; m < m_size; ++m) {
-          int32_t index = A_ids[m] / topk;
-          copy_stub(A + m * K, Aq_tmp + index * K, K);
-          As[m] = As_tmp[index];
+      const uint8_t* __restrict__ A;
+      const float* __restrict__ As;
+      if (sfc_stage1) {
+        A = A_sorted + offsets[mb] * K;
+        As = As_sorted + offsets[mb];
+      } else {
+        A = A_local;
+        As = As_local;
+        if (nb_offset == 0) {
+          // 1.a load A
+          const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
+          for (int64_t m = 0; m < m_size; ++m) {
+            int32_t index = A_ids[m] / topk;
+            copy_stub(A_local + m * K, Aq_tmp + index * K, K);
+            As_local[m] = As_tmp[index];
+          }
         }
       }
 
       if (use_brgemm) {
         // 1.b gemm: C0 = A @ B0
-        at::native::cpublas::brgemm(
+        moe_tile_brgemm_i8(
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ K,
             /* lda   */ K,
             /* ldb   */ n_size,
             /* ldc   */ BLOCK_N,
-            /* add_C */ false,
             /* A     */ A,
             /* B     */ B0,
-            /* C     */ C0);
+            /* C     */ C0,
+            use_xsmm);
 
         // 1.c gemm: C1 = A @ B1
-        at::native::cpublas::brgemm(
+        moe_tile_brgemm_i8(
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ K,
             /* lda   */ K,
             /* ldb   */ n_size,
             /* ldc   */ BLOCK_N,
-            /* add_C */ false,
             /* A     */ A,
             /* B     */ B1,
-            /* C     */ C1);
+            /* C     */ C1,
+            use_xsmm);
 
         const int32_t* Bcomp0 = reinterpret_cast<const int32_t*>(B0 + block_size_n() * K);
         const int32_t* Bcomp1 = reinterpret_cast<const int32_t*>(B1 + block_size_n() * K);
@@ -614,12 +837,32 @@ void fused_experts_int8_kernel_impl(
             /* ldb   */ n_size,
             /* ldc   */ N);
       }
-    });
+    };
+
+    if (sfc_stage1) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+      if (moe_sfc_traversal_enabled(use_xsmm)) {
+        sgl_kernel::sfc_ca::moe::loop_2d_sfc(
+            mb0, mb1, nb0, nb1,
+            [&](int64_t mb, int64_t nb) { body(mb, nb, /*nb_offset=*/0); });
+      } else {
+        // Row-major order over the pre-gathered sorted buffer (still gather-
+        // free: body ignores nb_offset on the sfc_stage1 path).
+        loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2,
+                        [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+                          body(mb, nb, nb_offset);
+                        });
+      }
+#endif
+    } else {
+      loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, body);
+    }
 
     if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
+      moe_brgemm_region_end(use_xsmm);
     }
   });
+  moe_profile_region_end(1);  // w13 (gate/up) GEMM region
 
   // stage 1.5: quantize ic1 to uint8, [M * topk, N]
   at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
@@ -638,13 +881,22 @@ void fused_experts_int8_kernel_impl(
   const int64_t stride_oc = packed_N;
 
   // parallel on [MB2, NB2]
+  moe_profile_region_begin();
+  // Pre-resolve every stage-2 tile kernel single-threaded (m_size in [1,BLOCK_M],
+  // fixed n=BLOCK_N, K=IC, ld_act=IC, ldc=BLOCK_N) before the parallel region.
+  if (use_brgemm)
+    moe_brgemm_prewarm(use_xsmm, /*n=*/BLOCK_N, /*K=*/IC, /*ld_act=*/IC,
+                       /*ldc=*/BLOCK_N, /*m_lo=*/1, /*m_hi=*/BLOCK_M);
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     // get local pointers
     int tid = get_thread_num();
     float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
     int32_t* __restrict__ C32 = reinterpret_cast<int32_t*>(C + BLOCK_M * BLOCK_N);
 
-    loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+    // Per-tile body. Output rows/cols are disjoint per (mb, nb) and the A/B
+    // pointers are derived from (mb, nb) with no per-mb activation copy, so the
+    // tile visit order is free: we use Gilbert SFC (phase 3.3) when enabled.
+    auto body = [&](int64_t mb, int64_t nb) {
       int64_t m_size = offsets[mb + 1] - offsets[mb];
       int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
 
@@ -661,17 +913,17 @@ void fused_experts_int8_kernel_impl(
 
       // 2.a gemm: C = A @ B
       if (use_brgemm) {
-        at::native::cpublas::brgemm(
+        moe_tile_brgemm_i8(
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ IC,
             /* lda   */ IC,
             /* ldb   */ n_size,
             /* ldc   */ BLOCK_N,
-            /* add_C */ false,
             /* A     */ A,
             /* B     */ B,
-            /* C     */ C32);
+            /* C     */ C32,
+            use_xsmm);
 
         // apply scales
         const int32_t* Bcomp = reinterpret_cast<const int32_t*>(B + block_size_n() * IC);
@@ -698,12 +950,22 @@ void fused_experts_int8_kernel_impl(
         float weight = topk_weights[index];
         copy_mul_stub(ic2 + index * K + nb * BLOCK_N, C + m * BLOCK_N, weight, n_size);
       }
-    });
+    };
+
+    if (moe_sfc_traversal_enabled(use_xsmm)) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+      sgl_kernel::sfc_ca::moe::loop_2d_sfc(mb0, mb1, nb0, nb1, body);
+#endif
+    } else {
+      loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC,
+                      [&](int64_t mb, int64_t nb, int64_t /*nb_offset*/) { body(mb, nb); });
+    }
 
     if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
+      moe_brgemm_region_end(use_xsmm);
     }
   });
+  moe_profile_region_end(2);  // w2 (down) GEMM region
 
   // stage 3: out = intermediate_cache2.sum(dim=1)
   //   from [M, topk, K] to [M, K]
@@ -782,16 +1044,24 @@ void shared_expert_int8_kernel_impl(
   const int64_t stride_n = packed_K;
 
   const bool use_brgemm = can_use_brgemm<int8_t>(M);
+  const bool use_xsmm = moe_libxsmm_enabled();
   const bool apply_scaling_factor = fused_experts_out != nullptr;
 
   // here we only parallel on half of 2N to fuse silu_and_mul with gemm
+  moe_profile_region_begin();
+  // Pre-resolve every stage-1 tile kernel single-threaded before parallel.
+  if (use_brgemm)
+    moe_brgemm_prewarm(use_xsmm, /*n=*/BLOCK_N, /*K=*/K, /*ld_act=*/K,
+                       /*ldc=*/BLOCK_N, /*m_lo=*/1, /*m_hi=*/BLOCK_M);
   parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     // get local pointers
     int tid = get_thread_num();
     int32_t* __restrict__ C0 = reinterpret_cast<int32_t*>(C_tmp) + tid * 2 * BLOCK_M * BLOCK_N;
     int32_t* __restrict__ C1 = C0 + BLOCK_M * BLOCK_N;
 
-    loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+    // gather-free: A = Aq_tmp + mb*BLOCK_M*K (no per-mb copy), so any tile
+    // visit order is correct -> Gilbert SFC (phase 3.3) when enabled.
+    auto body = [&](int64_t mb, int64_t nb) {
       // nb_upper from top half and nb_lower from bottom half
       int64_t nb_upper = nb, nb_lower = nb + NB;
       int64_t n_size = std::min(N - nb * BLOCK_N, BLOCK_N);
@@ -809,30 +1079,30 @@ void shared_expert_int8_kernel_impl(
 
       if (use_brgemm) {
         // 1.b gemm: C0 = A @ B0
-        at::native::cpublas::brgemm(
+        moe_tile_brgemm_i8(
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ K,
             /* lda   */ K,
             /* ldb   */ n_size,
             /* ldc   */ BLOCK_N,
-            /* add_C */ false,
             /* A     */ A,
             /* B     */ B0,
-            /* C     */ C0);
+            /* C     */ C0,
+            use_xsmm);
 
         // 1.c gemm: C1 = A @ B1
-        at::native::cpublas::brgemm(
+        moe_tile_brgemm_i8(
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ K,
             /* lda   */ K,
             /* ldb   */ n_size,
             /* ldc   */ BLOCK_N,
-            /* add_C */ false,
             /* A     */ A,
             /* B     */ B1,
-            /* C     */ C1);
+            /* C     */ C1,
+            use_xsmm);
 
         const int32_t* Bcomp0 = reinterpret_cast<const int32_t*>(B0 + block_size_n() * K);
         const int32_t* Bcomp1 = reinterpret_cast<const int32_t*>(B1 + block_size_n() * K);
@@ -857,12 +1127,22 @@ void shared_expert_int8_kernel_impl(
             /* ldb   */ n_size,
             /* ldc   */ N);
       }
-    });
+    };
+
+    if (moe_sfc_traversal_enabled(use_xsmm)) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+      sgl_kernel::sfc_ca::moe::loop_2d_sfc(mb0, mb1, nb0, nb1, body);
+#endif
+    } else {
+      loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * K * 2,
+                      [&](int64_t mb, int64_t nb, int64_t /*nb_offset*/) { body(mb, nb); });
+    }
 
     if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
+      moe_brgemm_region_end(use_xsmm);
     }
   });
+  moe_profile_region_end(11);  // shared-expert w13 GEMM region
 
   // stage 1.5: quantize ic1 to uint8, [M * topk, N]
   at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
@@ -880,13 +1160,19 @@ void shared_expert_int8_kernel_impl(
   const int64_t stride_oc = packed_N;
 
   // parallel on [MB2, NB2]
+  moe_profile_region_begin();
+  // Pre-resolve every stage-2 tile kernel single-threaded before parallel.
+  if (use_brgemm)
+    moe_brgemm_prewarm(use_xsmm, /*n=*/BLOCK_N, /*K=*/IC, /*ld_act=*/IC,
+                       /*ldc=*/BLOCK_N, /*m_lo=*/1, /*m_hi=*/BLOCK_M);
   parallel_2d(MB2, NB2, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
     // get local pointers
     int tid = get_thread_num();
     float* __restrict__ C = C_tmp + tid * 2 * BLOCK_M * BLOCK_N;
     int32_t* __restrict__ C32 = reinterpret_cast<int32_t*>(C + BLOCK_M * BLOCK_N);
 
-    loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+    // gather-free: A = Aq_tmp + mb*BLOCK_M*N, outputs disjoint per tile -> SFC.
+    auto body = [&](int64_t mb, int64_t nb) {
       int64_t m_size = std::min(M - mb * BLOCK_M, BLOCK_M);
       int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
 
@@ -899,17 +1185,17 @@ void shared_expert_int8_kernel_impl(
       const float* __restrict__ Bs = w2s + nb * BLOCK_N;
 
       if (use_brgemm) {
-        at::native::cpublas::brgemm(
+        moe_tile_brgemm_i8(
             /* M     */ m_size,
             /* N     */ n_size,
             /* K     */ IC,
             /* lda   */ IC,
             /* ldb   */ n_size,
             /* ldc   */ BLOCK_N,
-            /* add_C */ false,
             /* A     */ A,
             /* B     */ B,
-            /* C     */ C32);
+            /* C     */ C32,
+            use_xsmm);
 
         // apply scales
         const int32_t* Bcomp = reinterpret_cast<const int32_t*>(B + block_size_n() * IC);
@@ -938,12 +1224,22 @@ void shared_expert_int8_kernel_impl(
         const scalar_t* __restrict__ fused_out_row = apply_scaling_factor ? (fused_out + m * K) : nullptr;
         add_mul_stub(out + m * K, C + m * BLOCK_N, fused_out_row, routed_scaling_factor, n_size);
       }
-    });
+    };
+
+    if (moe_sfc_traversal_enabled(use_xsmm)) {
+#ifdef SGL_KERNEL_HAS_SFC_CA
+      sgl_kernel::sfc_ca::moe::loop_2d_sfc(mb0, mb1, nb0, nb1, body);
+#endif
+    } else {
+      loop_2d<int8_t>(mb0, mb1, nb0, nb1, BLOCK_N * IC,
+                      [&](int64_t mb, int64_t nb, int64_t /*nb_offset*/) { body(mb, nb); });
+    }
 
     if (use_brgemm) {
-      at::native::cpublas::brgemm_release();
+      moe_brgemm_region_end(use_xsmm);
     }
   });
+  moe_profile_region_end(12);  // shared-expert w2 (down) GEMM region
 }
 
 #define INSTANTIATE_SHARED_EXPERT_INT8_TEMPLATE(TYPE) \

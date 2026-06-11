@@ -398,6 +398,199 @@ def register_fake_ops():
         N = post_mul_mat.shape[1]
         return mat1.new_empty(M, N)
 
+    # ---- SFC-CA GEMM backend (LIBXSMM) ----
+    # mat2 is exposed back to PyTorch with the original [N, K] sizes/strides
+    # (via as_strided over a custom VNNI-blocked storage), so N == mat2.shape[0].
+    if hasattr(torch.ops.sgl_kernel, "sfc_ca_linear"):
+
+        @torch.library.register_fake("sgl_kernel::sfc_ca_convert_weight_packed")
+        def _(weight):
+            return torch.empty_like(weight)
+
+        @torch.library.register_fake("sgl_kernel::sfc_ca_linear")
+        def _(mat1, mat2, bias):
+            M = mat1.shape[0]
+            N = mat2.shape[0]
+            return mat1.new_empty(M, N)
+
+        @torch.library.register_fake("sgl_kernel::sfc_ca_linear_silu")
+        def _(mat1, mat2, bias):
+            M = mat1.shape[0]
+            N = mat2.shape[0]
+            return mat1.new_empty(M, N)
+
+        @torch.library.register_fake("sgl_kernel::sfc_ca_fused_linear_sigmoid_mul")
+        def _(mat1, mat2, bias, post_mul_mat):
+            M = mat1.shape[0]
+            N = post_mul_mat.shape[-1]
+            return mat1.new_empty(M, N)
+
+        # Blocked-activation variants. The blocked-input linear consumes a 4D
+        # tile [Mb,Kb,bm,bk] and returns flat [Mb*bm, N]. The fully blocked
+        # linear returns [Mb,Nb,bm,bn] when blocked_output=True; otherwise the
+        # flat shape. We model only the blocked_output=False path here, which
+        # is what UnquantizedLinearMethod.apply currently dispatches.
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_linear_blocked_input"):
+
+            @torch.library.register_fake("sgl_kernel::sfc_ca_linear_blocked_input")
+            def _(mat1, mat2, bias):
+                Mb, _Kb, bm, _bk = mat1.shape
+                N = mat2.shape[0]
+                return mat1.new_empty(Mb * bm, N)
+
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_linear_blocked"):
+            import os as _os_fake
+            _sfc_bm = int(_os_fake.environ.get("SGLANG_SFC_BM", "32"))
+            _sfc_bn = int(_os_fake.environ.get("SGLANG_SFC_BN", "32"))
+
+            @torch.library.register_fake("sgl_kernel::sfc_ca_linear_blocked")
+            def _(mat1, mat2, bias, blocked_input, blocked_output):
+                if blocked_input:
+                    Mb, _Kb, bm, _bk = mat1.shape
+                    M = Mb * bm
+                else:
+                    M = mat1.shape[0]
+                    bm = _sfc_bm  # C++ planner SFC_BM (env SGLANG_SFC_BM)
+                N = mat2.shape[0]
+                if blocked_output:
+                    bn = _sfc_bn  # C++ planner SFC_BN (env SGLANG_SFC_BN)
+                    return mat1.new_empty(M // bm, N // bn, bm, bn)
+                return mat1.new_empty(M, N)
+
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_block_activation"):
+
+            @torch.library.register_fake("sgl_kernel::sfc_ca_block_activation")
+            def _(act, bm, bk):
+                M, K = act.shape
+                return act.new_empty(M // bm, K // bk, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_unblock_activation"):
+
+            @torch.library.register_fake("sgl_kernel::sfc_ca_unblock_activation")
+            def _(act_blocked):
+                Mb, Kb, bm, bk = act_blocked.shape
+                return act_blocked.new_empty(Mb * bm, Kb * bk)
+
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_convert_weight_packed_int8"):
+
+            @torch.library.register_fake(
+                "sgl_kernel::sfc_ca_convert_weight_packed_int8"
+            )
+            def _(weight, scale):
+                return torch.empty_like(weight)
+
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_int8_linear"):
+
+            @torch.library.register_fake("sgl_kernel::sfc_ca_int8_linear")
+            def _(x, packed_weight, w_scale, bias, out=None, blocked_input=False):
+                N = packed_weight.shape[0]
+                out_shape = list(x.shape)
+                out_shape[-1] = N
+                return x.new_empty(out_shape, dtype=torch.bfloat16)
+
+        if hasattr(torch.ops.sgl_kernel, "rmsnorm_blocked_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::rmsnorm_blocked_cpu")
+            def _(x, weight, eps, bm, bk):
+                M, K = x.shape
+                return x.new_empty(M // bm, K // bk, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "fused_add_rmsnorm_blocked_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::fused_add_rmsnorm_blocked_cpu")
+            def _(x, residual, weight, eps, bm, bk):
+                M, K = x.shape
+                return x.new_empty(M // bm, K // bk, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "silu_and_mul_blocked_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::silu_and_mul_blocked_cpu")
+            def _(x, bm, bk):
+                M = x.size(0)
+                K = x.size(-1) // 2
+                return x.new_empty(M // bm, K // bk, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "rmsnorm_blocked_io_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::rmsnorm_blocked_io_cpu")
+            def _(x, weight, eps):
+                return torch.empty_like(x)
+
+        if hasattr(torch.ops.sgl_kernel, "fused_add_rmsnorm_blocked_io_cpu"):
+
+            @torch.library.register_fake(
+                "sgl_kernel::fused_add_rmsnorm_blocked_io_cpu"
+            )
+            def _(x, residual, weight, eps):
+                return torch.empty_like(x)
+
+        # Gemma variants (same shape semantics).
+        if hasattr(torch.ops.sgl_kernel, "gemma_rmsnorm_blocked_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::gemma_rmsnorm_blocked_cpu")
+            def _(x, weight, eps, bm, bk):
+                M, K = x.shape
+                return x.new_empty(M // bm, K // bk, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "gemma_fused_add_rmsnorm_blocked_cpu"):
+
+            @torch.library.register_fake(
+                "sgl_kernel::gemma_fused_add_rmsnorm_blocked_cpu"
+            )
+            def _(x, residual, weight, eps, bm, bk):
+                M, K = x.shape
+                return x.new_empty(M // bm, K // bk, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "gemma_rmsnorm_blocked_io_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::gemma_rmsnorm_blocked_io_cpu")
+            def _(x, weight, eps):
+                return torch.empty_like(x)
+
+        if hasattr(torch.ops.sgl_kernel, "gemma_fused_add_rmsnorm_blocked_io_cpu"):
+
+            @torch.library.register_fake(
+                "sgl_kernel::gemma_fused_add_rmsnorm_blocked_io_cpu"
+            )
+            def _(x, residual, weight, eps):
+                return torch.empty_like(x)
+
+        if hasattr(torch.ops.sgl_kernel, "silu_and_mul_blocked_io_cpu"):
+
+            @torch.library.register_fake("sgl_kernel::silu_and_mul_blocked_io_cpu")
+            def _(x):
+                Mb, Kb_full, bm, bk = x.shape
+                return x.new_empty(Mb, Kb_full // 2, bm, bk)
+
+        if hasattr(torch.ops.sgl_kernel, "sfc_ca_print_gemm_profile"):
+            # NOTE: sfc_ca_print_gemm_profile / sfc_ca_reset_gemm_profile are
+            # registered as CatchAll kernels on the C++ side (no tensor args,
+            # so BackendSelect can't route them); they implicitly act as
+            # CompositeImplicitAutograd and therefore do NOT need a
+            # register_fake — torch.compile traces through them as the
+            # no-op they are.
+
+            # If SGLANG_SFC_CA_GEMM_PROFILE=1, register a Python-level atexit
+            # hook that asks the C++ profiler to dump its per-shape breakdown.
+            # This catches clean interpreter shutdown paths; the C++ singleton
+            # destructor would only fire on natural process exit, which sglang
+            # does not always reach (scheduler subprocess is usually killed
+            # with SIGKILL on teardown).
+            import os as _os
+            import atexit as _atexit
+
+            if _os.environ.get("SGLANG_SFC_CA_GEMM_PROFILE", "0") not in (
+                "0", "", "false", "False",
+            ):
+
+                def _sfc_ca_print_on_exit():
+                    try:
+                        torch.ops.sgl_kernel.sfc_ca_print_gemm_profile()
+                    except Exception:
+                        pass
+
+                _atexit.register(_sfc_ca_print_on_exit)
+
     @torch.library.register_fake("sgl_kernel::fused_qkvzba_split_reshape_cat_cpu")
     def _(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v):
         batch = mixed_qkvz.shape[0]

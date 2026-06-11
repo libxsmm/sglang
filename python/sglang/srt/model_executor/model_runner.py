@@ -1217,6 +1217,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     # Bind OpenMP threads to CPU cores
                     torch.ops.sgl_kernel.init_cpu_threads_env(self.local_omp_cpuid)
 
+                    # Expose this worker's TP rank to the C++ SFC-CA MoE profiler
+                    # (one process == one TP rank on CPU) so it can report only
+                    # the chosen rank instead of all ranks interleaved.
+                    os.environ["SGLANG_SFC_CA_TP_RANK"] = str(self.tp_rank)
+
                     # Set local size to hint SGLang to use shared memory based AllReduce
                     os.environ["LOCAL_SIZE"] = str(self.tp_size)
                     torch.ops.sgl_kernel.initialize(self.tp_size, self.tp_rank)

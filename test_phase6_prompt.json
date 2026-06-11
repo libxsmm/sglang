@@ -1,0 +1,8 @@
+{
+  "text": "Alexander the Great, born in Pella in 356 BC and dead in Babylon by the age of thirty-two, remains one of the most consequential figures in human history. The story of his short but extraordinary life can be told in five acts. The first act covers his birth and youth: the son of King Philip II of Macedon and Queen Olympias, he was tutored from the age of thirteen by the philosopher Aristotle, who taught him geography, ethics, biology, and rhetoric. The second act begins with his accession to the Macedonian throne in 336 BC after his father was assassinated; within two years he had crushed revolts in Greece, leveled the city of Thebes, and reaffirmed the League of Corinth. The third act, his Persian campaign, opens in the spring of 334 BC with the crossing of the Hellespont and the symbolic spear-cast onto the soil of Asia. Three great battles followed:",
+  "sampling_params": {
+    "max_new_tokens": 512,
+    "temperature": 0.0,
+    "top_p": 1.0
+  }
+}

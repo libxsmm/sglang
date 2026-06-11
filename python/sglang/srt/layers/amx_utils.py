@@ -1,10 +1,44 @@
 import logging
+import os
 
 import torch
 
 from sglang.srt.utils import cpu_has_amx_support
 
 logger = logging.getLogger(__name__)
+
+
+def use_sfc_ca_gemm_backend() -> bool:
+    """Return True if SGLANG_USE_SFC_CA_GEMM=1 is set in the environment.
+
+    The SFC-CA backend is a CPU (x86_64) GEMM path built on LIBXSMM BRGEMM
+    micro-kernels. It is selected at load time: the weight prepack swaps in
+    a VNNI-blocked tensor and `UnquantizedLinearMethod.apply` routes through
+    `torch.ops.sgl_kernel.sfc_ca_linear`. Cached state (kernels, plans,
+    blocked weights, scratch) lives in the sgl-kernel C++ extension.
+    """
+    v = os.environ.get("SGLANG_USE_SFC_CA_GEMM", "")
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def use_sfc_ca_blocked_acts() -> bool:
+    """Return True if SGLANG_SFC_CA_BLOCKED_ACT=1 is set.
+
+    Enables the blocked-activation fusion in the SFC-CA producer/consumer
+    chains: RMSNorm and SiLU+Mul emit [Mb,Kb,bm,bk] tiles consumed directly
+    by the following GEMM via blocked_input=True. Only meaningful when
+    `use_sfc_ca_gemm_backend()` is also True.
+    """
+    v = os.environ.get("SGLANG_SFC_CA_BLOCKED_ACT", "")
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def sfc_ca_blocked_act_size() -> int:
+    """Tile size (bm == bk) used by the blocked-activation path."""
+    try:
+        return int(os.environ.get("SGLANG_SFC_CA_BLOCKED_ACT_SIZE", "32"))
+    except ValueError:
+        return 32
 
 from enum import IntEnum
 
@@ -30,8 +64,12 @@ def amx_process_weight_after_loading(weight, is_conv=False):
         return torch.ops.sgl_kernel.causal_conv1d_weight_pack(
             weight.view(-1, weight.size(-1))
         )
-    else:
-        return torch.ops.sgl_kernel.convert_weight_packed(weight)
+    if use_sfc_ca_gemm_backend() and weight.dim() == 2 and weight.dtype in (
+        torch.bfloat16,
+        torch.float32,
+    ):
+        return torch.ops.sgl_kernel.sfc_ca_convert_weight_packed(weight)
+    return torch.ops.sgl_kernel.convert_weight_packed(weight)
 
 
 # TODO: currently gemm kernel has the below requirements:
@@ -93,6 +131,12 @@ def _amx_process_weight_after_loading(
 
     module.use_intel_amx_backend = (
         device == torch.device("cpu") and cpu_has_amx_support()
+    )
+    # Tag the module so dispatch sites (e.g. UnquantizedLinearMethod.apply)
+    # can route to torch.ops.sgl_kernel.sfc_ca_linear. The SFC-CA backend is
+    # only meaningful when AMX is available and weights are 2D BF16/FP32.
+    module.use_sfc_ca_backend = (
+        module.use_intel_amx_backend and use_sfc_ca_gemm_backend()
     )
 
     if qweight_packed_method is None:

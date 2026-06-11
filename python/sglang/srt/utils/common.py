@@ -293,6 +293,16 @@ def use_intel_amx_backend(layer):
     return getattr(layer, "use_intel_amx_backend", False)
 
 
+def use_sfc_ca_backend(layer):
+    """Whether `layer` was prepacked for the SFC-CA GEMM backend.
+
+    See `sglang.srt.layers.amx_utils.use_sfc_ca_gemm_backend` for the
+    selector logic; this attribute is set on the module by
+    `_amx_process_weight_after_loading` when the env var is enabled.
+    """
+    return getattr(layer, "use_sfc_ca_backend", False)
+
+
 def xpu_has_xmx_support():
     # TODO: update with XPU capability query
     if is_xpu():

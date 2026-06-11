@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, cast
 
@@ -32,6 +33,8 @@ from sglang.srt.utils import (
     set_weight_attrs,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.common import use_sfc_ca_backend
+from sglang.srt.layers.amx_utils import use_sfc_ca_gemm_backend
 from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 if TYPE_CHECKING:
@@ -41,6 +44,21 @@ _is_cuda = is_cuda()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_cpu_arm64 = is_host_cpu_arm64()
+
+
+def _sfc_ca_int8_blocked_quant() -> bool:
+    """Whether to use blocked uint8 layout for internal activation quantization.
+
+    Controlled by SGLANG_SFC_CA_INT8_BLOCKED_QUANT (default: 1 = enabled).
+    This is independent of --sfc-ca-blocked-activations which only affects
+    the bf16 inter-layer pipeline.
+    """
+    return os.environ.get("SGLANG_SFC_CA_INT8_BLOCKED_QUANT", "1") in ("1", "true")
+
+# Cache env-var lookup at import time — this flag is queried on every linear
+# `apply()` call (hundreds per decode step). The os.environ.get + str compare
+# was costing ~0.3ms per decode step on Llama-3-70B/TP=3 (320 linear calls).
+_SFC_CA_INT8_BLOCKED_QUANT_CACHED: bool = _sfc_ca_int8_blocked_quant()
 
 if _is_cuda:
     from sgl_kernel import int8_scaled_mm
@@ -161,7 +179,19 @@ class W8A8Int8LinearMethod(LinearMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu:
-            if _is_cpu_amx_available:
+            if _is_cpu_amx_available and use_sfc_ca_gemm_backend():
+                # SFC-CA INT8 path: pack weight in our own VNNI=4 signed
+                # layout and register it in the sidecar PrepackedWeightInt8
+                # registry. layer.weight becomes a view of that storage.
+                packed = torch.ops.sgl_kernel.sfc_ca_convert_weight_packed_int8(
+                    layer.weight.data, layer.weight_scale.data
+                )
+                new_weight = Parameter(packed, requires_grad=False)
+                new_weight.__dict__ = layer.weight.__dict__
+                layer.weight = new_weight
+                layer.use_intel_amx_backend = False
+                layer.use_sfc_ca_backend = True
+            elif _is_cpu_amx_available:
                 _amx_process_weight_after_loading(layer, ["weight"])
             elif _is_cpu_arm64:
                 layer.weight = Parameter(layer.weight.data, requires_grad=False)
@@ -208,6 +238,11 @@ class W8A8Int8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ):
+        if use_sfc_ca_backend(layer):
+            return torch.ops.sgl_kernel.sfc_ca_int8_linear(
+                x, layer.weight, layer.weight_scale, bias,
+                None, _SFC_CA_INT8_BLOCKED_QUANT_CACHED
+            )
         if use_intel_amx_backend(layer) or _is_cpu_arm64:
             return torch.ops.sgl_kernel.int8_scaled_mm_with_quant(
                 x,

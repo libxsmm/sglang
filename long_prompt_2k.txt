@@ -1,0 +1,120 @@
+The history of computing is often told as a story of machines, but it is more
+accurately a story of ideas slowly escaping the limits of the materials that
+once contained them. Long before silicon, the desire to mechanize calculation
+drove craftsmen to build elaborate devices of brass and wood, each one a frozen
+argument about how numbers ought to move. The abacus, the slide rule, and the
+mechanical adding machine were not merely tools; they were physical theories of
+arithmetic, embodying assumptions about which operations were common, which were
+rare, and which were worth the expense of automating. When we study these early
+instruments we are really studying the priorities of the people who made them,
+and the quiet ways in which a tool teaches its user to think.
+
+The decisive turn came when calculation stopped being a fixed property of a
+machine and became something a machine could be instructed to perform. This is
+the idea of the program, and it is far older than the electronic computer. In
+the nineteenth century, Charles Babbage imagined an Analytical Engine whose
+behavior would be governed by punched cards, and Ada Lovelace, writing about
+that unbuilt machine, grasped something subtle that many of her contemporaries
+missed. She saw that if a device could manipulate symbols according to rules,
+then it was not confined to numbers at all. It might, in principle, compose
+music or reason about any domain whose relationships could be expressed
+formally. The machine was general, and its generality was its most important
+feature. That insight, more than any particular mechanism, is the seed from
+which modern computing grew.
+
+For this idea to bear fruit, however, the world needed a precise account of what
+it means to follow a rule. That account arrived in the nineteen thirties, not
+from engineers but from logicians wrestling with the foundations of mathematics.
+Alan Turing, seeking to settle a question about which problems could be solved by
+any systematic procedure, described an imaginary device of disarming simplicity:
+a tape divided into cells, a head that could read and write symbols, and a small
+table of instructions telling the head how to behave. This abstract machine could
+not do anything a patient clerk with paper could not also do, and that was
+exactly the point. By stripping computation down to its barest essentials, Turing
+gave the world a definition of the computable, and with it a way to prove that
+certain tasks lie forever beyond the reach of any algorithm. The same analysis
+revealed the existence of a universal machine, one capable of imitating every
+other machine of its kind when given a suitable description. The modern computer
+is, in a real sense, a physical approximation of that universal machine.
+
+The translation from logical idea to working hardware was driven by necessity, as
+so much technological change has been. During the Second World War, the demand
+for rapid calculation of artillery tables, the breaking of enemy codes, and later
+the design of weapons created an appetite for speed that human computers, working
+by hand, could not satisfy. Vacuum tubes, originally developed for radio, could
+switch far faster than any relay, and engineers began to assemble them by the
+thousands into machines that filled entire rooms and consumed enormous amounts of
+power. These first electronic computers were temperamental, their tubes burning
+out with discouraging regularity, but they demonstrated that the universal
+machine could be made real and could be made fast. The question was no longer
+whether such devices were possible, but how reliable, how small, and how
+affordable they could eventually become.
+
+The answer to that question was the transistor, and the answer behind the
+transistor was a deeper understanding of the physics of materials. A small piece
+of carefully prepared semiconductor could do the work of a vacuum tube while
+consuming a fraction of the power and occupying a fraction of the space. More
+importantly, transistors could be manufactured together on a single slab of
+silicon, their connections etched in place rather than wired by hand. This was
+the integrated circuit, and it changed the economics of computing in a way that
+no single invention before it had. Each advance in fabrication allowed more
+components to be packed into the same area, and as the components shrank they also
+grew faster and cheaper. For decades this pattern held with such regularity that
+it acquired the status of a law, a self-fulfilling prophecy that the industry
+organized itself to sustain. The result was a relentless compounding of
+capability that carried computers from air-conditioned laboratories into offices,
+then homes, and finally pockets.
+
+Yet raw hardware is only half of the story, and arguably the less interesting
+half. A computer with no instructions is an expensive paperweight, and the
+problem of telling a machine what to do turned out to be as deep as the problem
+of building the machine itself. Early programmers worked in the raw numerical
+codes that the hardware understood directly, a painstaking and error-prone craft
+that admitted few practitioners. The invention of programming languages was an
+act of abstraction in the same spirit as Turing's, hiding the particular details
+of a given machine behind notations closer to human thought. A language let a
+programmer say what should happen, leaving a translator to work out how. Each new
+layer of abstraction sacrificed a little efficiency in exchange for a great deal
+of human productivity, and this trade has been made over and over, so that a
+modern application rests upon a tall stack of translations, each one trusting the
+layers beneath it to keep their promises.
+
+This habit of building on trusted layers is perhaps the central organizing
+principle of the entire field. We rarely solve a problem from first principles;
+instead we find an existing solution, wrap it in a simpler interface, and treat
+it as a reliable building block for the next problem. Operating systems hide the
+chaos of physical hardware behind tidy abstractions of files and processes.
+Networks hide the unreliability of physical links behind protocols that promise
+orderly delivery. Databases hide the difficulty of storing and retrieving
+information behind languages that let us ask questions without knowing how the
+answers are found. Each abstraction is a kind of bargain, and like all bargains
+it has costs that surface at inconvenient moments. When an abstraction leaks, when
+the messy reality it was meant to conceal forces its way back into view, the
+programmer is reminded that the tidy surface was always a convenient fiction.
+
+The most recent chapter in this long story concerns machines that appear to
+learn, and here the pattern of abstraction takes a curious turn. Rather than
+specifying step by step how a task should be performed, we now often specify only
+what success looks like and let a system adjust itself until its behavior matches.
+This is a profound shift in how we instruct machines, and it carries both promise
+and unease. The promise is that problems too subtle or too various to capture in
+explicit rules might yield to systems that discover their own rules from
+examples. The unease is that such systems can be difficult to understand, their
+competence and their failures alike emerging from arrangements of numbers that no
+person designed directly. We have built tools whose inner workings we must study
+empirically, almost as if they were natural phenomena rather than artifacts of our
+own making.
+
+Seen across its full sweep, the history of computing is a steady migration of
+intelligence from the human into the tool, accomplished not by any single leap
+but by countless small acts of abstraction, each one freeing attention for the
+next problem. The brass calculator relieved us of arithmetic, the compiler
+relieved us of machine code, the operating system relieved us of managing
+hardware, and the latest systems promise to relieve us of writing certain
+instructions at all. At every stage the same anxiety has appeared, the worry that
+in handing some capacity to a machine we diminish ourselves, and at every stage
+the more durable result has been that we redirected our attention to questions we
+could not previously afford to ask. Whether that pattern continues, and whether
+the newest tools will prove to be servants or rivals of human judgment, is a
+question the history cannot answer, because it is a question still being decided
+by the choices we make now.

@@ -50,6 +50,7 @@ from sglang.srt.layers.dp_attention import (
 
 # Layers - Others
 from sglang.srt.layers.layernorm import GemmaRMSNorm
+from sglang.srt.layers.amx_utils import use_sfc_ca_blocked_acts
 
 # Layers - Linear
 from sglang.srt.layers.linear import (
@@ -597,6 +598,20 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             is_last_layer=(layer_id == config.num_hidden_layers - 1),
         )
 
+        # SFC-CA blocked-activation fusion (LinearDecoderLayer variant):
+        # The GDN input projections (`in_proj_qkvz`, `in_proj_ba`) reshape
+        # via `seq_len, _ = hidden_states.shape`, so we cannot deliver
+        # blocked (4D) input to them — leave `input_layernorm` flat.
+        # On the output side, `out_proj` is a standard column-parallel
+        # linear, and the post-attention path is a dense MLP, so we can
+        # still fuse `out_proj` -> `post_attention_layernorm` -> `gate_up_proj`.
+        if use_sfc_ca_blocked_acts():
+            if isinstance(self.mlp, Qwen2MoeMLP):
+                self.post_attention_layernorm._sfc_ca_consumer = (
+                    self.mlp.gate_up_proj
+                )
+                self.linear_attn.out_proj.sfc_ca_blocked_out = True
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -803,6 +818,19 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         )
 
         self.alt_stream = alt_stream
+
+        # SFC-CA blocked-activation fusion. The norms emit blocked tiles
+        # consumed directly by qkv_proj / gate_up_proj; o_proj writes a
+        # blocked tile consumed by post_attention_layernorm. Only enabled
+        # when the global flag is on; helper checks per-layer eligibility.
+        if use_sfc_ca_blocked_acts():
+            self.input_layernorm._sfc_ca_consumer = self.qkv_proj
+            self.post_attention_layernorm._sfc_ca_consumer = (
+                self.mlp.gate_up_proj
+                if isinstance(self.mlp, Qwen2MoeMLP)
+                else None
+            )
+            self.o_proj.sfc_ca_blocked_out = True
 
     def _apply_qk_norm(
         self, q: torch.Tensor, k: torch.Tensor

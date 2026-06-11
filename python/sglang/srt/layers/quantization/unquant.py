@@ -37,6 +37,7 @@ from sglang.srt.utils import (
     set_weight_attrs,
     use_intel_amx_backend,
     use_intel_xpu_backend,
+    use_sfc_ca_backend,
 )
 
 if TYPE_CHECKING:
@@ -51,6 +52,15 @@ _is_hip = is_hip()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+
+# Blocked-output I/O chains require that the output tile width (BN) equals
+# the weight packing BK.  When BN != BK, blocked_output must be disabled to
+# avoid a bk-mismatch crash in the downstream blocked-input linear.
+import os as _os
+
+_sfc_bk = int(_os.environ.get("SGLANG_SFC_BK", "32"))
+_sfc_bn = int(_os.environ.get("SGLANG_SFC_BN", "32"))
+_sfc_blocked_output_ok = _sfc_bn == _sfc_bk
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -133,12 +143,49 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
 
+    # The SFC-CA path keeps weights in a custom blocked VNNI layout that is
+    # exposed back to PyTorch via `as_strided` with the original [N, K] sizes.
+    # `sgl_kernel::sfc_ca_linear` has a registered FakeTensor kernel (see
+    # `register_fake_ops` in cpu_graph_runner.py), so torch.compile treats it
+    # as an opaque op and traces straight through without graph breaks.
+
     def apply(
         self,
         layer: torch.nn.Module,
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if use_sfc_ca_backend(layer):
+            blocked_out = (
+                getattr(layer, "sfc_ca_blocked_out", False)
+                and _sfc_blocked_output_ok
+            )
+            # 4D input is a blocked activation tile [Mb,Kb,bm,bk]. Dispatch
+            # directly to the blocked-input GEMM and return flat [M,N] (or
+            # 4D blocked output if requested by `sfc_ca_blocked_out`).
+            if x.dim() == 4:
+                return torch.ops.sgl_kernel.sfc_ca_linear_blocked(
+                    x, layer.weight, bias, True, blocked_out
+                )
+            x_shapes = x.shape
+            if len(x_shapes) == 3:
+                x_flat = x.view(-1, x.shape[-1])
+            else:
+                x_flat = x
+            # Blocked-output with flat input requires M % SFC_BM == 0.
+            # The C++ planner uses SFC_BM for the output tile when no
+            # blocked input is provided. Decode-time batch sizes (1..16) do
+            # not satisfy this, so fall back to the flat-output GEMM.
+            _sfc_bm = int(_os.environ.get("SGLANG_SFC_BM", "32"))
+            if blocked_out and (x_flat.size(0) % _sfc_bm == 0):
+                return torch.ops.sgl_kernel.sfc_ca_linear_blocked(
+                    x_flat, layer.weight, bias, False, True
+                )
+            output = torch.ops.sgl_kernel.sfc_ca_linear(x_flat, layer.weight, bias)
+            if len(x_shapes) == 3:
+                output = output.view(x_shapes[0], x_shapes[1], -1)
+            return output
+
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

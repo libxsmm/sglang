@@ -22,6 +22,8 @@ limitations under the License.
 
 // silu_and_mul
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
+at::Tensor silu_and_mul_blocked_cpu(at::Tensor& input, int64_t bm, int64_t bk);
+at::Tensor silu_and_mul_blocked_io_cpu(at::Tensor& input);
 
 // gelu_and_mul
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input);
@@ -46,6 +48,14 @@ at::Tensor fused_rmsnorm_gated_cpu(at::Tensor& input, at::Tensor& weight, at::Te
 // fused_add_rmsnorm
 void fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
 void gemma_fused_add_rmsnorm_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
+at::Tensor rmsnorm_blocked_cpu(at::Tensor& input, at::Tensor& weight, double eps, int64_t bm, int64_t bk);
+at::Tensor fused_add_rmsnorm_blocked_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps, int64_t bm, int64_t bk);
+at::Tensor gemma_rmsnorm_blocked_cpu(at::Tensor& input, at::Tensor& weight, double eps, int64_t bm, int64_t bk);
+at::Tensor gemma_fused_add_rmsnorm_blocked_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps, int64_t bm, int64_t bk);
+at::Tensor rmsnorm_blocked_io_cpu(at::Tensor& input, at::Tensor& weight, double eps);
+at::Tensor fused_add_rmsnorm_blocked_io_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
+at::Tensor gemma_rmsnorm_blocked_io_cpu(at::Tensor& input, at::Tensor& weight, double eps);
+at::Tensor gemma_fused_add_rmsnorm_blocked_io_cpu(at::Tensor& input, at::Tensor& residual, at::Tensor& weight, double eps);
 
 // fused_add_layernorm
 at::Tensor fused_add_layernorm_cpu(
@@ -181,7 +191,8 @@ at::Tensor int8_scaled_mm_with_quant(
     at::Tensor& scales2,
     const std::optional<at::Tensor>& bias,
     at::ScalarType out_dtype,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<at::Tensor>& out_opt = std::nullopt);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
 // int4 gemm
@@ -199,6 +210,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
 // gemm
 at::Tensor
 weight_packed_linear(at::Tensor& mat1, at::Tensor& mat2, const std::optional<at::Tensor>& bias, bool is_vnni);
+
+// gemm timing
+std::tuple<int64_t, int64_t> weight_packed_linear_get_timing();
+void weight_packed_linear_reset_timing();
 
 // gemm fusion
 at::Tensor fused_linear_sigmoid_mul(
@@ -413,6 +428,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
+  m.def("silu_and_mul_blocked_cpu(Tensor input, int bm, int bk) -> Tensor");
+  m.impl("silu_and_mul_blocked_cpu", torch::kCPU, &silu_and_mul_blocked_cpu);
+  m.def("silu_and_mul_blocked_io_cpu(Tensor input) -> Tensor");
+  m.impl("silu_and_mul_blocked_io_cpu", torch::kCPU, &silu_and_mul_blocked_io_cpu);
   m.def("gelu_tanh_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_tanh_and_mul_cpu", torch::kCPU, &gelu_tanh_and_mul_cpu);
   m.def("gelu_and_mul_cpu(Tensor input) -> Tensor");
@@ -437,6 +456,34 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("fused_add_rmsnorm_cpu", torch::kCPU, &fused_add_rmsnorm_cpu);
   m.def("gemma_fused_add_rmsnorm_cpu(Tensor(a!) input, Tensor(a!) residual, Tensor weight, float eps) -> ()");
   m.impl("gemma_fused_add_rmsnorm_cpu", torch::kCPU, &gemma_fused_add_rmsnorm_cpu);
+  m.def("rmsnorm_blocked_cpu(Tensor input, Tensor weight, float eps, int bm, int bk) -> Tensor");
+  m.impl("rmsnorm_blocked_cpu", torch::kCPU, &rmsnorm_blocked_cpu);
+  m.def(
+      "fused_add_rmsnorm_blocked_cpu(Tensor(a!) input, Tensor(a!) residual, "
+      "Tensor weight, float eps, int bm, int bk) -> Tensor");
+  m.impl("fused_add_rmsnorm_blocked_cpu", torch::kCPU,
+         &fused_add_rmsnorm_blocked_cpu);
+  m.def("gemma_rmsnorm_blocked_cpu(Tensor input, Tensor weight, float eps, int bm, int bk) -> Tensor");
+  m.impl("gemma_rmsnorm_blocked_cpu", torch::kCPU, &gemma_rmsnorm_blocked_cpu);
+  m.def(
+      "gemma_fused_add_rmsnorm_blocked_cpu(Tensor(a!) input, Tensor(a!) residual, "
+      "Tensor weight, float eps, int bm, int bk) -> Tensor");
+  m.impl("gemma_fused_add_rmsnorm_blocked_cpu", torch::kCPU,
+         &gemma_fused_add_rmsnorm_blocked_cpu);
+  m.def("rmsnorm_blocked_io_cpu(Tensor input, Tensor weight, float eps) -> Tensor");
+  m.impl("rmsnorm_blocked_io_cpu", torch::kCPU, &rmsnorm_blocked_io_cpu);
+  m.def(
+      "fused_add_rmsnorm_blocked_io_cpu(Tensor input, Tensor(a!) residual, "
+      "Tensor weight, float eps) -> Tensor");
+  m.impl("fused_add_rmsnorm_blocked_io_cpu", torch::kCPU,
+         &fused_add_rmsnorm_blocked_io_cpu);
+  m.def("gemma_rmsnorm_blocked_io_cpu(Tensor input, Tensor weight, float eps) -> Tensor");
+  m.impl("gemma_rmsnorm_blocked_io_cpu", torch::kCPU, &gemma_rmsnorm_blocked_io_cpu);
+  m.def(
+      "gemma_fused_add_rmsnorm_blocked_io_cpu(Tensor input, Tensor(a!) residual, "
+      "Tensor weight, float eps) -> Tensor");
+  m.impl("gemma_fused_add_rmsnorm_blocked_io_cpu", torch::kCPU,
+         &gemma_fused_add_rmsnorm_blocked_io_cpu);
   m.def(
       "fused_add_layernorm_cpu(Tensor input, Tensor residual, Tensor weight, Tensor? bias, float eps) -> "
       "Tensor");
@@ -518,7 +565,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // quant + igemm
   m.def(
       "int8_scaled_mm_with_quant(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, ScalarType out_dtype, bool "
-      "is_vnni) -> Tensor");
+      "is_vnni, Tensor? out=None) -> Tensor");
   m.impl("int8_scaled_mm_with_quant", torch::kCPU, &int8_scaled_mm_with_quant);
 
 #if !defined(SGLANG_CPU_ARM64_SKIP_X86_ONLY_OPS)
@@ -536,6 +583,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // gemm
   m.def("weight_packed_linear(Tensor mat1, Tensor mat2, Tensor? bias, bool is_vnni) -> Tensor");
   m.impl("weight_packed_linear", torch::kCPU, &weight_packed_linear);
+
+  // gemm timing helpers (no-tensor catchall: register schema + impl together).
+  m.def("weight_packed_linear_get_timing() -> (int, int)",
+        &weight_packed_linear_get_timing);
+  m.def("weight_packed_linear_reset_timing() -> ()",
+        &weight_packed_linear_reset_timing);
 
   // gemm fusion
   m.def(

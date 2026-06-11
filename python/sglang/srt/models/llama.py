@@ -64,6 +64,9 @@ _is_npu = is_npu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 
+from sglang.srt.layers import sfc_ca_blocked as _sfc_blk
+from sglang.srt.layers.amx_utils import use_sfc_ca_blocked_acts
+
 
 class LlamaMLP(nn.Module):
     def __init__(
@@ -99,6 +102,13 @@ class LlamaMLP(nn.Module):
             tp_size=tp_size,
             use_dp_attention_reduce=use_dp_attention_reduce,
         )
+        # SFC-CA blocked-activation fusion: gate_up_proj writes a blocked
+        # output so SiLU+Mul can run blocked-IO, and down_proj writes a
+        # blocked output so the next layer's input_layernorm can run
+        # blocked-IO. Gated by `use_sfc_ca_blocked_acts()`.
+        if use_sfc_ca_blocked_acts():
+            self.gate_up_proj.sfc_ca_blocked_out = True
+            self.down_proj.sfc_ca_blocked_out = True
         if hidden_act != "silu":
             raise ValueError(
                 f"Unsupported activation: {hidden_act}. "
@@ -113,7 +123,13 @@ class LlamaMLP(nn.Module):
         use_reduce_scatter: bool = False,
     ):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        # SFC-CA blocked-activation fusion: write SiLU+Mul output in blocked
+        # tile layout consumed directly by down_proj's blocked-input GEMM.
+        x_blocked = _sfc_blk.maybe_silu_and_mul_blocked(gate_up, self.down_proj)
+        if x_blocked is not None:
+            x = x_blocked
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(
             x,
             skip_all_reduce=use_reduce_scatter,
@@ -181,6 +197,11 @@ class LlamaAttention(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("o_proj", prefix),
         )
+        # SFC-CA blocked-activation fusion: o_proj writes a blocked output so
+        # the post-attention RMSNorm can run blocked-IO without materializing
+        # a flat activation.
+        if use_sfc_ca_blocked_acts():
+            self.o_proj.sfc_ca_blocked_out = True
 
         self.rotary_emb = get_rope(
             self.head_dim,
@@ -313,9 +334,27 @@ class LlamaDecoderLayer(nn.Module):
         # Self Attention
         if residual is None:
             residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
+            blocked = _sfc_blk.maybe_rmsnorm_blocked(
+                self.input_layernorm,
+                hidden_states,
+                None,
+                self.self_attn.qkv_proj,
+            )
+            if blocked is not None:
+                hidden_states, _ = blocked
+            else:
+                hidden_states = self.input_layernorm(hidden_states)
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            blocked = _sfc_blk.maybe_rmsnorm_blocked(
+                self.input_layernorm,
+                hidden_states,
+                residual,
+                self.self_attn.qkv_proj,
+            )
+            if blocked is not None:
+                hidden_states, residual = blocked
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
@@ -323,7 +362,16 @@ class LlamaDecoderLayer(nn.Module):
         )
 
         # Fully Connected
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        blocked = _sfc_blk.maybe_rmsnorm_blocked(
+            self.post_attention_layernorm,
+            hidden_states,
+            residual,
+            self.mlp.gate_up_proj,
+        )
+        if blocked is not None:
+            hidden_states, residual = blocked
+        else:
+            hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
@@ -407,6 +455,13 @@ class LlamaModel(nn.Module):
                 }
             )
         else:
+            # If the last decoder layer left hidden_states in 4D blocked
+            # layout (sfc_ca_blocked_out on the final down_proj), unblock it
+            # before the model-level RMSNorm, which expects flat [M, K].
+            if hidden_states.dim() == 4:
+                hidden_states = torch.ops.sgl_kernel.sfc_ca_unblock_activation(
+                    hidden_states
+                )
             hidden_states, _ = self.norm(hidden_states, residual)
 
         if len(aux_hidden_states) == 0:
